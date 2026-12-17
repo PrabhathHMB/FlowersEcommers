@@ -1,0 +1,737 @@
+// Bloom & Bliss – MySQL 8 schema
+// Conventions: UUID string ids, DECIMAL(12,2) money, soft delete via deletedAt where
+// historical references (orders, reviews, stock history) must be preserved.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────────── Enums ─────────────────────────────
+
+enum Role {
+  CUSTOMER
+  ADMIN
+}
+
+enum ProductStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PROCESSING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+}
+
+enum PaymentMethod {
+  COD
+  ONLINE
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCESSFUL
+  FAILED
+  CANCELLED
+  REFUNDED
+}
+
+enum CouponType {
+  PERCENTAGE
+  FIXED
+}
+
+enum StockMovementType {
+  INITIAL
+  RESTOCK
+  ADJUSTMENT
+  RESERVE
+  RELEASE
+  SALE
+  CANCELLATION_RETURN
+  RETURN
+}
+
+enum ReservationStatus {
+  ACTIVE
+  CONSUMED
+  RELEASED
+  EXPIRED
+}
+
+enum AddressType {
+  SHIPPING
+  BILLING
+  BOTH
+}
+
+enum NotificationType {
+  ORDER_PLACED
+  ORDER_STATUS
+  PAYMENT
+  LOW_STOCK
+  SYSTEM
+}
+
+// ───────────────────────────── Users & auth ─────────────────────────────
+
+model User {
+  id              String    @id @default(uuid())
+  email           String    @unique
+  passwordHash    String
+  firstName       String
+  lastName        String
+  phone           String?
+  role            Role      @default(CUSTOMER)
+  isActive        Boolean   @default(true)
+  emailVerifiedAt DateTime?
+  lastLoginAt     DateTime?
+  deletedAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  addresses            Address[]
+  refreshTokens        RefreshToken[]
+  passwordResetTokens  PasswordResetToken[]
+  cart                 Cart?
+  wishlist             Wishlist?
+  orders               Order[]
+  reviews              Review[]
+  notifications        Notification[]
+  couponUsages         CouponUsage[]
+  auditLogs            AuditLog[]           @relation("AuditActor")
+  stockMovements       StockMovement[]
+  collectedPayments    Payment[]            @relation("PaymentCollector")
+
+  @@index([role, isActive])
+  @@index([createdAt])
+}
+
+model RefreshToken {
+  id           String    @id @default(uuid())
+  userId       String
+  tokenHash    String    @unique
+  familyId     String // all rotated descendants share a family; reuse => revoke family
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  replacedById String?
+  userAgent    String?
+  ipAddress    String?
+  createdAt    DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([familyId])
+  @@index([expiresAt])
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Address {
+  id         String    @id @default(uuid())
+  userId     String
+  label      String? // Home, Office…
+  type       AddressType @default(SHIPPING)
+  fullName   String // recipient name
+  phone      String
+  line1      String
+  line2      String?
+  city       String
+  district   String?
+  province   String?
+  postalCode String?
+  country    String    @default("Sri Lanka")
+  isDefault  Boolean   @default(false)
+  deletedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isDefault])
+  @@index([city])
+}
+
+// ───────────────────────────── Catalog ─────────────────────────────
+
+model Category {
+  id            String    @id @default(uuid())
+  name          String
+  slug          String    @unique
+  description   String?   @db.Text
+  imageUrl      String?   @db.VarChar(1024)
+  imagePublicId String?
+  isActive      Boolean   @default(true)
+  sortOrder     Int       @default(0)
+  deletedAt     DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  products Product[]
+
+  @@index([isActive, sortOrder])
+}
+
+model Collection {
+  id          String    @id @default(uuid())
+  name        String
+  slug        String    @unique
+  description String?   @db.Text
+  imageUrl    String?   @db.VarChar(1024)
+  isActive    Boolean   @default(true)
+  sortOrder   Int       @default(0)
+  startsAt    DateTime?
+  endsAt      DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  products Product[]
+
+  @@index([isActive, sortOrder])
+}
+
+model Product {
+  id               String        @id @default(uuid())
+  categoryId       String
+  name             String
+  slug             String        @unique
+  sku              String?       @unique @db.VarChar(80)
+  shortDescription String?       @db.VarChar(500)
+  description      String        @db.Text
+  seoTitle         String?       @db.VarChar(190)
+  seoDescription   String?       @db.VarChar(320)
+  status           ProductStatus @default(DRAFT)
+  isAvailable      Boolean       @default(true)
+  isFeatured       Boolean       @default(false)
+  // Denormalised for listing/filtering/sorting; maintained by the product service.
+  basePrice        Decimal       @db.Decimal(12, 2) // lowest active variant price
+  soldCount        Int           @default(0)
+  avgRating        Decimal       @default(0) @db.Decimal(3, 2)
+  reviewCount      Int           @default(0)
+  deletedAt        DateTime?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  category    Category         @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  images      ProductImage[]
+  variants    ProductVariant[]
+  collections Collection[]
+  reviews     Review[]
+  wishlistItems WishlistItem[]
+  orderItems  OrderItem[]
+
+  @@index([categoryId, status])
+  @@index([status, isAvailable, deletedAt])
+  @@index([isFeatured])
+  @@index([basePrice])
+  @@index([soldCount])
+  @@index([createdAt])
+  @@fulltext([name, shortDescription])
+}
+
+model ProductImage {
+  id         String   @id @default(uuid())
+  productId  String
+  url        String   @db.VarChar(1024)
+  publicId   String? // Cloudinary public id
+  alt        String?
+  sortOrder  Int      @default(0)
+  isPrimary  Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId, sortOrder])
+}
+
+model ProductVariant {
+  id             String    @id @default(uuid())
+  productId      String
+  name           String // e.g. "Small (12 stems)"
+  sku            String    @unique
+  description    String?   @db.VarChar(500)
+  price          Decimal   @db.Decimal(12, 2)
+  compareAtPrice Decimal?  @db.Decimal(12, 2)
+  isActive       Boolean   @default(true)
+  sortOrder      Int       @default(0)
+  deletedAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  product      Product            @relation(fields: [productId], references: [id], onDelete: Cascade)
+  inventory    Inventory?
+  cartItems    CartItem[]
+  orderItems   OrderItem[]
+  reservations StockReservation[]
+  movements    StockMovement[]
+
+  @@index([productId, isActive])
+  @@index([price])
+}
+
+// ───────────────────────────── Inventory ─────────────────────────────
+// available = onHand - reserved (computed in code; DB CHECK constraints guarantee
+// onHand >= 0, reserved >= 0 and reserved <= onHand, so overselling is impossible
+// even under concurrent writers).
+
+model Inventory {
+  id                String   @id @default(uuid())
+  variantId         String   @unique
+  onHand            Int      @default(0)
+  reserved          Int      @default(0)
+  lowStockThreshold Int      @default(5)
+  version           Int      @default(0) // optimistic concurrency aid
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  variant   ProductVariant   @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  movements StockMovement[]
+
+  @@index([onHand, reserved])
+}
+
+model StockMovement {
+  id             String            @id @default(uuid())
+  inventoryId    String
+  variantId      String
+  type           StockMovementType
+  quantity       Int // signed change to onHand (0 for pure reserve/release)
+  reservedDelta  Int               @default(0)
+  onHandBefore   Int               @default(0)
+  onHandAfter    Int
+  reservedBefore Int               @default(0)
+  reservedAfter  Int
+  reason         String?
+  orderId        String?
+  actorId        String?
+  createdAt      DateTime          @default(now())
+
+  inventory Inventory      @relation(fields: [inventoryId], references: [id], onDelete: Cascade)
+  variant   ProductVariant @relation(fields: [variantId], references: [id], onDelete: Restrict)
+  actor     User?          @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([inventoryId, createdAt])
+  @@index([variantId, createdAt])
+  @@index([orderId])
+  @@index([type])
+}
+
+// A reservation holds stock for an order until paid/confirmed or until expiresAt.
+// A future scheduled job (NOT implemented yet) will release rows where
+// status = ACTIVE AND expiresAt < now(); the (status, expiresAt) index supports that query.
+model StockReservation {
+  id        String            @id @default(uuid())
+  orderId   String
+  variantId String
+  quantity  Int
+  status    ReservationStatus @default(ACTIVE)
+  expiresAt DateTime
+  releasedAt DateTime?
+  createdAt DateTime          @default(now())
+  updatedAt DateTime          @updatedAt
+
+  order   Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variant ProductVariant @relation(fields: [variantId], references: [id], onDelete: Restrict)
+
+  @@unique([orderId, variantId])
+  @@index([status, expiresAt])
+  @@index([variantId])
+}
+
+// ───────────────────────────── Cart & wishlist ─────────────────────────────
+
+model Cart {
+  id         String    @id @default(uuid())
+  userId     String    @unique
+  couponCode String?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  user  User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items CartItem[]
+}
+
+model CartItem {
+  id          String   @id @default(uuid())
+  cartId      String
+  variantId   String
+  quantity    Int
+  giftMessage String?  @db.VarChar(500)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  cart    Cart           @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  variant ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@unique([cartId, variantId])
+  @@index([variantId])
+}
+
+model Wishlist {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user  User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items WishlistItem[]
+}
+
+model WishlistItem {
+  id         String   @id @default(uuid())
+  wishlistId String
+  productId  String
+  createdAt  DateTime @default(now())
+
+  wishlist Wishlist @relation(fields: [wishlistId], references: [id], onDelete: Cascade)
+  product  Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([wishlistId, productId])
+  @@index([productId])
+}
+
+// ───────────────────────────── Delivery configuration ─────────────────────────────
+
+model DeliveryZone {
+  id                   String   @id @default(uuid())
+  name                 String   @unique
+  fee                  Decimal  @db.Decimal(12, 2)
+  freeDeliveryMinOrder Decimal? @db.Decimal(12, 2)
+  isActive             Boolean  @default(true)
+  sortOrder            Int      @default(0)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  areas  DeliveryZoneArea[]
+  orders Order[]
+
+  @@index([isActive])
+}
+
+// A city/area served by a zone. City is unique across zones so eligibility is unambiguous.
+model DeliveryZoneArea {
+  id        String   @id @default(uuid())
+  zoneId    String
+  city      String
+  createdAt DateTime @default(now())
+
+  zone DeliveryZone @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+
+  @@unique([city])
+  @@index([zoneId])
+}
+
+model DeliverySlot {
+  id            String   @id @default(uuid())
+  label         String
+  startTime     String   @db.VarChar(5) // HH:mm, Asia/Colombo
+  endTime       String   @db.VarChar(5)
+  capacity      Int? // max orders per day for this slot; null = unlimited
+  cutoffMinutes Int      @default(120) // minimum lead time before slot start
+  isActive      Boolean  @default(true)
+  sortOrder     Int      @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  orders Order[]
+
+  @@index([isActive, sortOrder])
+}
+
+// ───────────────────────────── Orders & payments ─────────────────────────────
+
+model Order {
+  id                   String        @id @default(uuid())
+  orderNumber          String        @unique
+  userId               String
+  idempotencyKey       String?       @unique
+  status               OrderStatus   @default(PENDING)
+  paymentMethod        PaymentMethod
+  paymentStatus        PaymentStatus @default(PENDING) // denormalised from latest Payment
+
+  // Customer snapshot
+  customerName  String
+  customerPhone String
+  customerEmail String
+
+  // Delivery address snapshot
+  shipLine1      String
+  shipLine2      String?
+  shipCity       String
+  shipDistrict   String?
+  shipProvince   String?
+  shipPostalCode String?
+  shipCountry    String  @default("Sri Lanka")
+
+  zoneId       String?
+  zoneName     String?
+  deliveryDate DateTime @db.Date
+  slotId       String?
+  slotLabel    String
+  recipientName        String?
+  giftMessage          String? @db.VarChar(500)
+  deliveryInstructions String? @db.VarChar(1000)
+
+  // Money (always computed server-side)
+  currency      String  @default("LKR") @db.VarChar(3)
+  subtotal      Decimal @db.Decimal(12, 2)
+  discountTotal Decimal @default(0) @db.Decimal(12, 2)
+  deliveryFee   Decimal @default(0) @db.Decimal(12, 2)
+  total         Decimal @db.Decimal(12, 2)
+  couponId      String?
+  couponCode    String?
+
+  confirmedAt     DateTime?
+  shippedAt       DateTime?
+  deliveredAt     DateTime?
+  cancelledAt     DateTime?
+  cancelReason    String?
+  adminNotes      String?   @db.Text
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  user          User               @relation(fields: [userId], references: [id], onDelete: Restrict)
+  zone          DeliveryZone?      @relation(fields: [zoneId], references: [id], onDelete: SetNull)
+  slot          DeliverySlot?      @relation(fields: [slotId], references: [id], onDelete: SetNull)
+  coupon        Coupon?            @relation(fields: [couponId], references: [id], onDelete: SetNull)
+  items         OrderItem[]
+  payments      Payment[]
+  statusHistory OrderStatusHistory[]
+  reservations  StockReservation[]
+  couponUsage   CouponUsage?
+
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@index([paymentStatus])
+  @@index([paymentMethod])
+  @@index([deliveryDate, slotId])
+  @@index([createdAt])
+}
+
+model OrderItem {
+  id          String  @id @default(uuid())
+  orderId     String
+  productId   String
+  variantId   String
+  // Snapshots – never change after purchase
+  productName String
+  variantName String
+  sku         String
+  imageUrl    String? @db.VarChar(1024)
+  unitPrice   Decimal @db.Decimal(12, 2)
+  quantity    Int
+  lineTotal   Decimal @db.Decimal(12, 2)
+  giftMessage String? @db.VarChar(500)
+
+  order   Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product Product        @relation(fields: [productId], references: [id], onDelete: Restrict)
+  variant ProductVariant @relation(fields: [variantId], references: [id], onDelete: Restrict)
+
+  @@index([orderId])
+  @@index([productId])
+  @@index([variantId])
+}
+
+model OrderStatusHistory {
+  id         String       @id @default(uuid())
+  orderId    String
+  fromStatus OrderStatus?
+  toStatus   OrderStatus
+  note       String?
+  actorId    String?
+  createdAt  DateTime     @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+}
+
+model Payment {
+  id                String        @id @default(uuid())
+  orderId           String
+  method            PaymentMethod
+  provider          String? // "PAYHERE" | null for COD
+  status            PaymentStatus @default(PENDING)
+  amount            Decimal       @db.Decimal(12, 2)
+  currency          String        @default("LKR") @db.VarChar(3)
+  providerPaymentId String? // PayHere payment_id
+  statusMessage     String?
+  paidAt            DateTime?
+  collectedAt       DateTime? // COD collection time
+  collectedById     String?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  order         Order                 @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  collectedBy   User?                 @relation("PaymentCollector", fields: [collectedById], references: [id], onDelete: SetNull)
+  notifications PaymentNotification[]
+
+  @@index([orderId])
+  @@index([status])
+  @@index([providerPaymentId])
+}
+
+// Raw gateway callbacks, stored for audit and idempotency.
+// notificationKey = sha256(merchant_id | order_id | payment_id | status_code | amount).
+// The UNIQUE constraint guarantees a given notification is processed only once.
+model PaymentNotification {
+  id               String    @id @default(uuid())
+  notificationKey  String    @unique
+  paymentId        String?
+  orderRef         String // order_id echoed by the gateway
+  providerPaymentId String?
+  statusCode       Int
+  amount           Decimal   @db.Decimal(12, 2)
+  currency         String    @db.VarChar(3)
+  signatureValid   Boolean
+  rawPayload       Json
+  processed        Boolean   @default(false)
+  processingResult String?
+  receivedAt       DateTime  @default(now())
+  processedAt      DateTime?
+
+  payment Payment? @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+
+  @@index([orderRef])
+  @@index([paymentId])
+  @@index([receivedAt])
+}
+
+// ───────────────────────────── Promotions ─────────────────────────────
+
+model Coupon {
+  id              String     @id @default(uuid())
+  code            String     @unique
+  description     String?
+  type            CouponType
+  value           Decimal    @db.Decimal(12, 2) // percent (0-100) or LKR amount
+  maxDiscount     Decimal?   @db.Decimal(12, 2) // cap for percentage coupons
+  minOrderAmount  Decimal    @default(0) @db.Decimal(12, 2)
+  startsAt        DateTime?
+  expiresAt       DateTime?
+  usageLimit      Int? // total redemptions
+  perUserLimit    Int?
+  usedCount       Int        @default(0)
+  isActive        Boolean    @default(true)
+  deletedAt       DateTime?
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  usages CouponUsage[]
+  orders Order[]
+
+  @@index([isActive, expiresAt])
+}
+
+model CouponUsage {
+  id             String   @id @default(uuid())
+  couponId       String
+  userId         String
+  orderId        String   @unique
+  discountAmount Decimal  @db.Decimal(12, 2)
+  createdAt      DateTime @default(now())
+
+  coupon Coupon @relation(fields: [couponId], references: [id], onDelete: Restrict)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Restrict)
+  order  Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([couponId, userId])
+}
+
+// ───────────────────────────── Engagement ─────────────────────────────
+
+model Review {
+  id         String    @id @default(uuid())
+  productId  String
+  userId     String
+  rating     Int // 1..5 (validated in API, CHECK constraint in migration)
+  title      String?
+  comment    String?   @db.Text
+  isApproved Boolean   @default(true)
+  deletedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, userId])
+  @@index([productId, isApproved, createdAt])
+}
+
+model Notification {
+  id        String           @id @default(uuid())
+  userId    String
+  type      NotificationType
+  title     String
+  body      String           @db.Text
+  data      Json?
+  readAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt, createdAt])
+}
+
+model NewsletterSubscriber {
+  id             String    @id @default(uuid())
+  email          String    @unique
+  subscribedAt   DateTime  @default(now())
+  unsubscribedAt DateTime?
+}
+
+// ───────────────────────────── Platform ─────────────────────────────
+
+model BusinessSetting {
+  key         String   @id @db.VarChar(100)
+  value       Json
+  group       String   @default("general") @db.VarChar(50)
+  isPublic    Boolean  @default(false) // safe to expose to the storefront
+  description String?
+  updatedAt   DateTime @updatedAt
+
+  @@index([group])
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  actorId    String?
+  action     String // e.g. "product.update"
+  entityType String
+  entityId   String?
+  metadata   Json?
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([actorId, createdAt])
+  @@index([entityType, entityId])
+  @@index([action])
+  @@index([createdAt])
+}
